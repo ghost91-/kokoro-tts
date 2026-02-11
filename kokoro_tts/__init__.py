@@ -9,8 +9,9 @@ import time
 import signal
 import difflib
 import warnings
-from threading import Event
 import re
+import subprocess
+import shutil
 
 # Third-party imports
 import numpy as np
@@ -161,7 +162,7 @@ Options:
     --lang <str>        Set language (default: en-us)
     --voice <str>       Set voice or blend voices (default: interactive selection)
     --split-output <dir> Save each chunk as separate file in directory
-    --format <str>      Audio format: wav or mp3 (default: wav)
+    --format <str>      Audio format: wav, mp3, or opus (default: wav; opus requires ffmpeg)
     --debug             Show detailed debug information
     --model <path>      Path to kokoro-v1.0.onnx model file (default: ./kokoro-v1.0.onnx)
     --voices <path>     Path to voices-v1.0.bin file (default: ./voices-v1.0.bin)
@@ -185,6 +186,13 @@ Examples:
     kokoro-tts input.epub --split-output ./chunks/ --debug
     kokoro-tts input.txt output.wav --model /path/to/model.onnx --voices /path/to/voices.bin
     kokoro-tts input.txt --model ./models/kokoro-v1.0.onnx --voices ./models/voices-v1.0.bin
+    echo "Hello World" | kokoro-tts - - --format opus  # stdin to stdout
+    kokoro-tts input.txt output.opus --format opus  # opus file output
+    kokoro-tts input.txt - --format opus | ffplay -autoexit -nodisp -  # pipe to audio player
+    
+    # Cross-platform stdin/stdout:
+    # Linux/macOS: echo "text" | kokoro-tts - - --format opus
+    # Windows: echo text | kokoro-tts CONIN$ CONOUT$ --format opus
     """)
 
 def print_supported_languages(model_path="kokoro-v1.0.onnx", voices_path="voices-v1.0.bin"):
@@ -808,13 +816,27 @@ def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: floa
         return None, None
 
 def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, lang="en-us", 
-                         stream=False, split_output=None, format="wav", debug=False, stdin_indicators=None,
-                         model_path="kokoro-v1.0.onnx", voices_path="voices-v1.0.bin"):
+                          stream=False, split_output=None, format="wav", debug=False, stdin_indicators=None,
+                          output_indicators=None, output_to_stdout=None, model_path="kokoro-v1.0.onnx", voices_path="voices-v1.0.bin"):
     global stop_spinner
     
     # Define stdin indicators if not provided
     if stdin_indicators is None:
         stdin_indicators = ['/dev/stdin', '-', 'CONIN$']  # CONIN$ is Windows stdin
+    
+    # Define stdout indicators if not provided
+    if output_indicators is None:
+        output_indicators = ['-', '/dev/stdout', 'CONOUT$']  # CONOUT$ is Windows stdout
+    
+    # Detect stdout output
+    if output_to_stdout is None:
+        output_to_stdout = output_file and output_file in output_indicators
+    
+    stdout_fd = sys.stdout.fileno()
+    if output_to_stdout:
+        sys.stdout = sys.stderr
+    
+    message_stream = sys.stderr if output_to_stdout else sys.stdout
     
     # Check for required files first
     check_required_files(model_path, voices_path)
@@ -997,7 +1019,10 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
                             retry_count=0, debug=debug  # Add retry parameters
                         )
                         if samples is not None:
-                            sf.write(chunk_file, samples, sample_rate)
+                            if format == 'opus':
+                                write_opus_file(samples, sample_rate, stdout_fd, chunk_file, "OPUS chunk")
+                            else:
+                                sf.write(chunk_file, samples, sample_rate)
                             processed_chunks += 1
                     except Exception as e:
                         print(f"\nError processing chunk {chunk_num}: {e}")
@@ -1015,51 +1040,104 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
             
             print(f"\nCreated audio files for {len(chapters)} chapters in {split_output}/")
         else:
-            # Combine all chapters into one file
-            all_samples = []
-            sample_rate = None
-            
-            for chapter_num, chapter in enumerate(chapters, 1):
-                print(f"\nProcessing: {chapter['title']}")
-                chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
-                processed_chunks = 0
-                total_chunks = len(chunks)
+            if output_to_stdout:
+                opus_writer = None
+                sample_rate = None
                 
-                for chunk_num, chunk in enumerate(chunks, 1):
-                    if stop_audio:  # Check for interruption
-                        break
+                for chapter_num, chapter in enumerate(chapters, 1):
+                    print(f"\nProcessing: {chapter['title']}", file=message_stream)
+                    chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+                    processed_chunks = 0
+                    total_chunks = len(chunks)
                     
-                    stop_spinner = False
-                    spinner_thread = threading.Thread(
-                        target=spinning_wheel,
-                        args=(f"Processing chunk {chunk_num}/{total_chunks}",)
-                    )
-                    spinner_thread.start()
-                    
-                    try:
-                        samples, sr = process_chunk_sequential(
-                            chunk, kokoro, voice, speed, lang,
-                            retry_count=0, debug=debug  # Add retry parameters
+                    for chunk_num, chunk in enumerate(chunks, 1):
+                        if stop_audio:  # Check for interruption
+                            break
+                        
+                        stop_spinner = False
+                        spinner_thread = threading.Thread(
+                            target=spinning_wheel,
+                            args=(f"Processing chunk {chunk_num}/{total_chunks}",)
                         )
-                        if samples is not None:
-                            if sample_rate is None:
-                                sample_rate = sr
-                            all_samples.extend(samples)
-                            processed_chunks += 1
-                    except Exception as e:
-                        print(f"\nError processing chunk {chunk_num}: {e}")
+                        spinner_thread.start()
+                        
+                        try:
+                            samples, sr = process_chunk_sequential(
+                                chunk, kokoro, voice, speed, lang,
+                                retry_count=0, debug=debug  # Add retry parameters
+                            )
+                            if samples is not None:
+                                if sample_rate is None:
+                                    sample_rate = sr
+                                    opus_writer = open_opus_ffmpeg_writer(sample_rate, stdout_fd)
+                                elif sr != sample_rate:
+                                    print("Error: Sample rate changed during processing.", file=sys.stderr)
+                                    sys.exit(1)
+                                write_opus_stream(samples, opus_writer)
+                                processed_chunks += 1
+                        except Exception as e:
+                            print(f"\nError processing chunk {chunk_num}: {e}", file=sys.stderr)
+                        
+                        stop_spinner = True
+                        spinner_thread.join()
                     
-                    stop_spinner = True
-                    spinner_thread.join()
+                    print(f"\nCompleted {chapter['title']}: {processed_chunks}/{total_chunks} chunks processed", file=message_stream)
                 
-                print(f"\nCompleted {chapter['title']}: {processed_chunks}/{total_chunks} chunks processed")
-            
-            if all_samples:
-                print("\nSaving complete audio file...")
-                if not output_file:
-                    output_file = f"{os.path.splitext(input_file)[0]}.{format}"
-                sf.write(output_file, all_samples, sample_rate)
-                print(f"Created {output_file}")
+                if opus_writer:
+                    finalize_opus_stream(opus_writer, "stdout OPUS")
+                else:
+                    print("No audio data generated.", file=sys.stderr)
+            else:
+                # Combine all chapters into one file
+                all_samples = []
+                sample_rate = None
+                
+                for chapter_num, chapter in enumerate(chapters, 1):
+                    print(f"\nProcessing: {chapter['title']}")
+                    chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+                    processed_chunks = 0
+                    total_chunks = len(chunks)
+                    
+                    for chunk_num, chunk in enumerate(chunks, 1):
+                        if stop_audio:  # Check for interruption
+                            break
+                        
+                        stop_spinner = False
+                        spinner_thread = threading.Thread(
+                            target=spinning_wheel,
+                            args=(f"Processing chunk {chunk_num}/{total_chunks}",)
+                        )
+                        spinner_thread.start()
+                        
+                        try:
+                            samples, sr = process_chunk_sequential(
+                                chunk, kokoro, voice, speed, lang,
+                                retry_count=0, debug=debug  # Add retry parameters
+                            )
+                            if samples is not None:
+                                if sample_rate is None:
+                                    sample_rate = sr
+                                all_samples.extend(samples)
+                                processed_chunks += 1
+                        except Exception as e:
+                            print(f"\nError processing chunk {chunk_num}: {e}")
+                        
+                        stop_spinner = True
+                        spinner_thread.join()
+                    
+                    print(f"\nCompleted {chapter['title']}: {processed_chunks}/{total_chunks} chunks processed")
+                
+                if all_samples:
+                    # Write to file as usual
+                    print("\nSaving complete audio file...")
+                    if not output_file:
+                        output_file = f"{os.path.splitext(input_file)[0]}.{format}"
+                    
+                    if format == 'opus':
+                        write_opus_file(all_samples, sample_rate, stdout_fd, output_file, "OPUS file")
+                    else:
+                        sf.write(output_file, all_samples, sample_rate)
+                    print(f"Created {output_file}")
 
 async def stream_audio(kokoro, text, voice, speed, lang, debug=False):
     global stop_spinner, stop_audio
@@ -1095,6 +1173,71 @@ async def stream_audio(kokoro, text, voice, speed, lang, debug=False):
         stop_spinner = False
     
     print("\nStreaming completed.")
+
+def open_opus_ffmpeg_writer(sample_rate, stdout_fd, file_name=None):
+    """Open an ffmpeg process that writes Ogg Opus."""
+    if not shutil.which('ffmpeg'):
+        print("Error: ffmpeg is required for OPUS output.", file=sys.stderr)
+        print("Install ffmpeg and try again.", file=sys.stderr)
+        sys.exit(1)
+    
+    if not isinstance(stdout_fd, int):
+        print("Error: OPUS output requires a valid stdout file descriptor.", file=sys.stderr)
+        sys.exit(1)
+
+    command = [
+        'ffmpeg',
+        '-hide_banner',
+        '-loglevel', 'error',
+        '-f', 's16le',
+        '-ar', str(sample_rate),
+        '-ac', '1',
+        '-i', 'pipe:0',
+        '-c:a', 'libopus',
+        '-f', 'ogg',
+        'pipe:1' if file_name is None else file_name
+    ]
+    
+    try:
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=stdout_fd if file_name is None else subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            close_fds=False
+        )
+    except Exception as e:
+        print(f"Error starting ffmpeg: {e}", file=sys.stderr)
+        sys.exit(1)
+
+def samples_to_int16(samples):
+    if not isinstance(samples, np.ndarray):
+        samples = np.array(samples, dtype=np.float32)
+    return (samples * 32767).astype(np.int16)
+
+def write_opus_file(samples, sample_rate, stdout_fd, output_file, label):
+    opus_writer = open_opus_ffmpeg_writer(sample_rate, stdout_fd, output_file)
+    write_opus_stream(samples, opus_writer)
+    finalize_opus_stream(opus_writer, label)
+
+def write_opus_stream(samples, opus_writer):
+    samples_int16 = samples_to_int16(samples)
+    opus_writer.stdin.write(samples_int16.tobytes())
+
+def finalize_opus_stream(opus_writer, label):
+    opus_writer.stdin.close()
+    opus_writer.wait()
+    finalize_opus_writer(opus_writer, label)
+
+def finalize_opus_writer(opus_writer, label):
+    if opus_writer.returncode != 0:
+        stderr_output = opus_writer.stderr.read()
+        message = stderr_output.decode('utf-8', errors='replace').strip()
+        print(f"Error: ffmpeg failed while writing {label}.", file=sys.stderr)
+        if message:
+            print(message, file=sys.stderr)
+        sys.exit(1)
 
 def handle_ctrl_c(signum, frame):
     global stop_spinner, stop_audio
@@ -1209,7 +1352,10 @@ def merge_chunks_to_chapters(split_output_dir, format="wav"):
                 all_samples = np.array(all_samples)
                 
                 # Save merged audio
-                sf.write(merged_file, all_samples, sample_rate)
+                if format == 'opus':
+                    write_opus_file(all_samples, sample_rate, sys.stdout.fileno(), merged_file, "OPUS merge output")
+                else:
+                    sf.write(merged_file, all_samples, sample_rate)
                 print(f"Successfully merged {processed_chunks}/{total_chunks} chunks")
                 
                 # Verify the output file
@@ -1314,13 +1460,36 @@ def main():
     
     # Parse arguments
     input_file = None
-    if len(sys.argv) > 1 and not sys.argv[1].startswith('--'):
-        input_file = sys.argv[1]
-        output_file = sys.argv[2] if len(sys.argv) > 2 and not sys.argv[2].startswith('--') else None
-    else:
-        output_file = None
+    output_file = None
+    positional_args = []
+    skip_next = False
+    option_args = {'--speed', '--lang', '--voice', '--split-output', '--format', '--model', '--voices'}
+    for arg in sys.argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg.startswith('--'):
+            if arg in option_args:
+                skip_next = True
+            continue
+        positional_args.append(arg)
+    if positional_args:
+        input_file = positional_args[0]
+    if len(positional_args) > 1:
+        output_file = positional_args[1]
 
     stream = '--stream' in sys.argv
+    
+    # Detect stdout output (before parsing other args)
+    output_indicators = ['-', '/dev/stdout', 'CONOUT$']
+    output_to_stdout = output_file and output_file in output_indicators
+    
+    # Prevent conflicting options
+    if stream and output_to_stdout:
+        print("Error: Cannot use --stream and stdout output together.", file=sys.stderr)
+        print("Use --stream to play audio, or use '-' as output_file to pipe audio.", file=sys.stderr)
+        sys.exit(1)
+    
     speed = 1.0  # default speed
     lang = "en-us"  # default language
     voice = None  # default to interactive selection
@@ -1346,13 +1515,22 @@ def main():
             split_output = sys.argv[i + 1]
         elif arg == '--format' and i + 1 < len(sys.argv):
             format = sys.argv[i + 1].lower()
-            if format not in ['wav', 'mp3']:
-                print("Error: Format must be either 'wav' or 'mp3'")
+            if format not in ['wav', 'mp3', 'opus']:
+                print("Error: Format must be one of: wav, mp3, opus")
                 sys.exit(1)
         elif arg == '--model' and i + 1 < len(sys.argv):
             model_path = sys.argv[i + 1]
         elif arg == '--voices' and i + 1 < len(sys.argv):
             voices_path = sys.argv[i + 1]
+    
+    # Prevent --split-output and stdout conflict
+    if output_to_stdout and split_output:
+        print("Error: Cannot use --split-output with stdout output.", file=sys.stderr)
+        sys.exit(1)
+    
+    if output_to_stdout and merge_chunks:
+        print("Error: Cannot use --merge-chunks with stdout output.", file=sys.stderr)
+        sys.exit(1)
     
     # Handle merge chunks operation
     if merge_chunks:
@@ -1374,8 +1552,13 @@ def main():
         sys.exit(1)
     
     # Ensure the output file has a proper extension if specified
-    if output_file and not output_file.endswith(('.' + format)):
+    if output_file and not output_to_stdout and not output_file.endswith(('.' + format)):
         print(f"Error: Output file must have .{format} extension.")
+        sys.exit(1)
+    
+    # Force OPUS format for stdout output
+    if output_to_stdout and format != 'opus':
+        print("Error: Stdout output requires --format opus.", file=sys.stderr)
         sys.exit(1)
     
     # Add debug flag
@@ -1385,9 +1568,9 @@ def main():
     convert_text_to_audio(input_file, output_file, voice=voice, stream=stream, 
                          speed=speed, lang=lang, split_output=split_output, 
                          format=format, debug=debug, stdin_indicators=stdin_indicators,
+                         output_to_stdout=output_to_stdout,
                          model_path=model_path, voices_path=voices_path)
 
 
 if __name__ == '__main__':
     main()
-

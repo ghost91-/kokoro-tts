@@ -188,7 +188,7 @@ kokoro-tts <input_text_file> [<output_audio_file>] [options]
   - Single voice: Use voice name (e.g., "af_sarah")
   - Blended voices: Use "voice1:weight,voice2:weight" format
 - `--split-output <dir>`: Save each chunk as separate file in directory
-- `--format <str>`: Audio format: wav or mp3 (default: wav)
+- `--format <str>`: Audio format: wav, mp3, or opus (default: wav; opus uses ffmpeg)
 - `--debug`: Show detailed debug information during processing
 
 ### Input Formats
@@ -197,6 +197,11 @@ kokoro-tts <input_text_file> [<output_audio_file>] [options]
 - `.epub`: EPUB book input (will process chapters)
 - `.pdf`: PDF document input (extracts chapters from TOC or content)
 - `-` or `/dev/stdin` (Linux/macOS) or `CONIN$` (Windows): Standard input (stdin)
+
+### Standard Output (stdout)
+
+Use `-` or `/dev/stdout` (Linux/macOS) or `CONOUT$` (Windows) as the output file.
+Requires `--format opus` and `ffmpeg`.
 
 ### Examples
 
@@ -208,10 +213,19 @@ kokoro-tts input.txt output.wav --speed 1.2 --lang en-us --voice af_sarah
 echo "Hello World" | kokoro-tts - --stream
 cat input.txt | kokoro-tts - output.wav
 
-# Cross-platform stdin support:
+# Cross-platform stdin:
 # Linux/macOS: echo "text" | kokoro-tts - --stream
-# Windows: echo "text" | kokoro-tts - --stream
-# All platforms also support: kokoro-tts /dev/stdin --stream (Linux/macOS) or kokoro-tts CONIN$ --stream (Windows)
+# Windows: echo "text" | kokoro-tts CONIN$ --stream
+
+# Stdout examples (OPUS)
+echo "Hello World" | kokoro-tts - - --format opus > output.ogg
+kokoro-tts input.txt output.opus --format opus
+kokoro-tts input.txt - --format opus | ffplay -autoexit -nodisp -
+kokoro-tts input.txt - --format opus | pw-play -
+
+# Cross-platform stdout:
+# Linux/macOS: echo "text" | kokoro-tts - - --format opus
+# Windows: echo text | kokoro-tts CONIN$ CONOUT$ --format opus
 
 # Use voice blending (60-40 mix)
 kokoro-tts input.txt output.wav --voice "af_sarah:60,am_adam:40"
